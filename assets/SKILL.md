@@ -1,10 +1,10 @@
 ---
 name: memctrl
 description: |
-  Project memory for this repository: decisions and their reasons, conventions, environment
-  quirks and known pitfalls, stored locally by memctrl. Use it when you need project context
-  you can't work out from the code ("why did we choose X?", "how do tests run here?"), and
-  whenever you learn something a future session should know.
+  Use when you need project context you can't work out from the code ("why did we choose X?",
+  "how do tests run here?") or learn something a future session should know. Project memory for
+  this repository: decisions and their reasons, conventions, environment quirks and known
+  pitfalls, stored locally by memctrl.
 ---
 
 # memctrl: project memory
