@@ -249,6 +249,19 @@ Opening a 2.0 database with 2.1 adds two full-text indexes and a `memory_citatio
 - **Re-run `memctrl install`** with your `--tool` for the new skill, which describes checkpoints and no longer tells the agent to save work in progress to the `session` layer. `memctrl/templates/SKILL.md`, a 1.x file nothing installed, is deleted.
 - **Library:** new modules `checkpoint` and `gitmeta`. `project::Project` has a new public field `store_root`, the folder whose `.memctrl/` is used; build the struct with it. `Rules` and `UserConfig` have `continuity` (`rules::Continuity`). `context::fit_hook` and `context::HOOK_CHAR_CAP` cap a hook brief.
 
+## 2.9.0 → 2.10.0
+
+2.9.0 was never published, so coming from 2.8.0 read the 2.8.0 → 2.9.0 section first; everything in it applies.
+
+- **New command `memctrl sync-key`**: `init` (`{"status":"created"|"exists","id":…}`), `status` (`{"present":…,"id":…}`, never the key), and `show` and `set`, which work only at a terminal. The key is `sync.key` beside your user config (`$XDG_CONFIG_HOME/memctrl/`, `~/.config/memctrl/`, or `%APPDATA%\memctrl\` on Windows), mode 0600 on Unix. No `.memoryrc` setting reads or changes it.
+- **Exports gain `kid` and `sig`** in each entry's metadata when you have a key. 2.8 and 2.9 ignore both when they import, and drop them when they export; `memctrl check` accepts them. Upgrade every machine that exports, or its exports lose your signatures.
+- **Import reports** `signed_accepted` (entries your key signed, accepted without `--accept`) and `bad_signature` (lines whose signature is from another key or whose metadata changed after signing; they are treated as unsigned).
+- **`memctrl export --check` compares with your key's signatures**: on a machine without your key, or with another one, a file you exported reads as out of date. CI should use `memctrl check`, which needs no key.
+- **`memctrl checkpoint show|note|clear` take `--branch`**, and **`memctrl checkpoint import <file|-> [--branch B] [--force]`** is new (`{"status":"imported","branch":…,"from":…}`). It refuses files over 64 KiB, newer checkpoint versions, and a branch name git would refuse.
+- **Checkpoints may hold `carried_from`** (`{"branch":…,"at":…}`). 2.9 ignores it.
+- **No schema change.**
+- **Library:** new module `synckey`. `mirror::ImportOptions` has a new public field `key`; `mirror::render_signed` renders with a key. `checkpoint::Checkpoint` has `carried_from`; new `checkpoint::carried`, `file_for_branch`, `valid_branch` and `saved_at`.
+
 ## Recovery note
 
 The initial local migration checkout expired before GitHub publication. This branch reconstructs the native runtime from the unchanged original repository and retained design/review findings. Its verification is fresh; previous local build numbers are not used as evidence for this checkout.

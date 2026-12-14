@@ -12,7 +12,7 @@ use memctrl::{
     sanitize::{sanitize_text, sanitize_value, validate_identifier},
     semantic,
     store::MemoryStore,
-    telemetry, tree,
+    synckey, telemetry, tree,
 };
 use serde_json::{json, Value};
 use std::{
@@ -509,15 +509,61 @@ enum Command {
         #[command(subcommand)]
         command: SemanticCommand,
     },
+    /// Your sync key: what you export on one of your machines arrives active on the others.
+    #[command(name = "sync-key")]
+    SyncKey {
+        #[command(subcommand)]
+        command: SyncKeyCommand,
+    },
+}
+#[derive(Subcommand)]
+enum SyncKeyCommand {
+    /// Make a key on this machine (does nothing if one exists).
+    Init,
+    /// Print the key, to copy to your other machines. Only a person, in a terminal.
+    Show,
+    /// Paste the key from your other machine. Only a person, in a terminal.
+    Set {
+        /// Replace a different key already on this machine.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Whether this machine has a key, and its id (never the key).
+    Status,
 }
 #[derive(Subcommand)]
 enum CheckpointCommand {
     /// What the next session on this branch would get, however old (--format json: the stored file).
-    Show,
+    Show {
+        /// Another branch of this repository, instead of the one checked out.
+        #[arg(long)]
+        branch: Option<String>,
+    },
     /// Leave a note for the next session on this branch.
-    Note { text: String },
+    Note {
+        text: String,
+        /// Another branch of this repository, instead of the one checked out.
+        #[arg(long)]
+        branch: Option<String>,
+    },
     /// Delete this branch's checkpoint.
-    Clear,
+    Clear {
+        /// Another branch of this repository, instead of the one checked out.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Take over a checkpoint carried from another branch or machine (the JSON of
+    /// `checkpoint show --format json`), for the next session on this branch.
+    Import {
+        /// The JSON file, or - for standard input.
+        file: PathBuf,
+        /// The branch it is for, instead of the one checked out.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Replace a newer checkpoint already saved for that branch.
+        #[arg(long)]
+        force: bool,
+    },
 }
 #[derive(Subcommand)]
 enum SemanticCommand {
@@ -713,6 +759,7 @@ fn import_options(
         dry_run,
         trust_verification,
         accept,
+        key: None,
     }
 }
 
@@ -726,6 +773,8 @@ fn run_import(
 ) -> Result<Value> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let mut options = options;
+    options.key = synckey::load()?;
     let mut report = if options.accept && !options.dry_run {
         let mut accepting = Vec::new();
         let preview = mirror::ImportOptions {
@@ -800,7 +849,8 @@ fn run_export(
         .ok()
         .map(|t| mirror::normalize(&t));
     let merge_with = current.as_deref().filter(|_| !force);
-    let (text, count) = mirror::render_merged(store, &layers, merge_with).with_context(|| {
+    let key = synckey::load()?;
+    let (text, count) = mirror::render_signed(store, &layers, merge_with, key.as_ref()).with_context(|| {
         format!(
             "{} exists but can't be read as a memctrl export; fix it, or pass --force to overwrite it",
             shown(out)
@@ -1267,10 +1317,33 @@ fn checkpoint_command(
     }
     // `show` reads session-layer memories from the store.
     ensure!(!committed, committed_store(db, user));
-    let (file, branch) = checkpoint_file(db, &project.dir);
+    let named = match command {
+        Some(
+            CheckpointCommand::Show { branch }
+            | CheckpointCommand::Note { branch, .. }
+            | CheckpointCommand::Clear { branch }
+            | CheckpointCommand::Import { branch, .. },
+        ) => branch.as_deref(),
+        None => None,
+    };
+    let (file, branch) = match named {
+        Some(name) => {
+            ensure!(
+                checkpoint::valid_branch(name),
+                "not a branch name: {}",
+                sanitize_text(name)
+            );
+            let store_dir = db.parent().unwrap_or(Path::new(""));
+            (
+                checkpoint::file_for_branch(store_dir, &project.dir, name),
+                Some(sanitize_text(name)),
+            )
+        }
+        None => checkpoint_file(db, &project.dir),
+    };
     let now = chrono::Utc::now();
     let output = match command {
-        None | Some(CheckpointCommand::Show) => {
+        None | Some(CheckpointCommand::Show { .. }) => {
             ensure!(
                 !format.hook(),
                 "checkpoint show prints markdown or json; --format hook and gemini are for `memctrl checkpoint` run by a hook"
@@ -1292,7 +1365,39 @@ fn checkpoint_command(
                 }
             }
         }
-        Some(CheckpointCommand::Note { text }) => {
+        Some(CheckpointCommand::Import {
+            file: from, force, ..
+        }) => {
+            ensure!(
+                rules.continuity.enabled,
+                "checkpoints are off ([continuity] enabled = false, or MEMCTRL_CONTINUITY=off), so there is nothing to import into"
+            );
+            let text = read_limited(from, checkpoint::IMPORT_BYTES)?;
+            let incoming = checkpoint::carried(&text, rules.continuity.prompts, now)?;
+            let local = checkpoint::load(&file);
+            if !*force && !local.is_empty() {
+                if let (Some(mine), Some(theirs)) = (
+                    checkpoint::saved_at(&local),
+                    checkpoint::saved_at(&incoming),
+                ) {
+                    ensure!(
+                        mine <= theirs,
+                        "this branch has a newer checkpoint (saved {}); pass --force to replace it",
+                        checkpoint::age(mine, now)
+                    );
+                }
+            }
+            ensure!(
+                !incoming.is_empty(),
+                "the checkpoint has nothing to carry over"
+            );
+            let from_branch = incoming.branch.clone();
+            checkpoint::save(&file, &incoming)?;
+            serde_json::to_string(&sanitize_value(
+                &json!({"status": "imported", "branch": branch, "from": from_branch}),
+            ))? + "\n"
+        }
+        Some(CheckpointCommand::Note { text, .. }) => {
             let mut saved = checkpoint::load(&file);
             ensure!(saved.add_note(text, now), "nothing to save");
             saved.branch = branch;
@@ -1304,7 +1409,7 @@ fn checkpoint_command(
                 &json!({"status": "saved", "branch": saved.branch}),
             ))? + "\n"
         }
-        Some(CheckpointCommand::Clear) => {
+        Some(CheckpointCommand::Clear { .. }) => {
             let status = match std::fs::remove_file(&file) {
                 Ok(()) => "cleared",
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => "none",
@@ -1317,6 +1422,74 @@ fn checkpoint_command(
     };
     stdout.write_all(output.as_bytes())?;
     Ok(())
+}
+
+/// `memctrl sync-key`. The key itself is printed only to a person at a terminal, unsanitized
+/// (a 64-digit hex string reads like a secret, because it is one).
+fn sync_key_command(command: &SyncKeyCommand) -> Result<()> {
+    let path = synckey::default_path()
+        .context("no user config folder (set HOME, or APPDATA on Windows)")?;
+    let output = match command {
+        SyncKeyCommand::Init => match synckey::load_from(&path)? {
+            Some(key) => json!({"status": "exists", "id": key.id(), "path": path}),
+            None => {
+                let key = synckey::SyncKey::generate()?;
+                synckey::store_at(&path, &key, false)?;
+                json!({"status": "created", "id": key.id(), "path": path, "next": "run `memctrl sync-key show` here and `memctrl sync-key set` on your other machines"})
+            }
+        },
+        SyncKeyCommand::Status => match synckey::load_from(&path)? {
+            Some(key) => json!({"present": true, "id": key.id(), "path": path}),
+            None => json!({"present": false, "path": path}),
+        },
+        SyncKeyCommand::Show => {
+            ensure!(
+                at_terminal(),
+                "sync-key show prints your key, which only a person may copy: run it yourself in a terminal"
+            );
+            let key = synckey::load_from(&path)?
+                .context("no sync key on this machine; run `memctrl sync-key init` first")?;
+            eprintln!("Your sync key ({}). Anyone with it can make memories that arrive active on your machines; keep it private.", key.id());
+            println!("{}", key.to_hex());
+            return Ok(());
+        }
+        SyncKeyCommand::Set { replace } => {
+            ensure!(
+                at_terminal(),
+                "sync-key set changes which exports this machine trusts, which only a person can do: run it yourself in a terminal"
+            );
+            eprint!("Paste the key from `memctrl sync-key show` on your other machine: ");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let key = synckey::SyncKey::parse(&line)?;
+            synckey::store_at(&path, &key, *replace)?;
+            json!({"status": "set", "id": key.id(), "path": path})
+        }
+    };
+    println!("{}", sanitize_value(&output));
+    Ok(())
+}
+
+/// A file, or standard input for `-`, refused when longer than `limit` bytes.
+fn read_limited(path: &Path, limit: usize) -> Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX) + 1;
+    if path == Path::new("-") {
+        std::io::stdin().lock().take(cap).read_to_end(&mut bytes)?;
+    } else {
+        std::fs::File::open(path)
+            .with_context(|| format!("cannot read {}", path.display()))?
+            .take(cap)
+            .read_to_end(&mut bytes)?;
+    }
+    ensure!(
+        bytes.len() <= limit,
+        "{} is larger than {} KiB",
+        shown(path),
+        limit / 1024
+    );
+    String::from_utf8(bytes).context("not UTF-8 text")
 }
 
 /// This branch's checkpoint file, and the branch's name, sanitized. `worktree` is the folder
@@ -2178,10 +2351,15 @@ async fn execute(
         Command::Install { .. } => bail!("install is handled separately"),
         Command::Check { .. } => bail!("check is handled separately"),
         Command::Checkpoint { .. } => bail!("checkpoint is handled separately"),
+        Command::SyncKey { .. } => bail!("sync-key is handled separately"),
     };
     Ok(sanitize_value(&result))
 }
 async fn run(cli: Cli) -> Result<()> {
+    // The key belongs to you, not to a project: no rules or store are read.
+    if let Command::SyncKey { command } = &cli.command {
+        return sync_key_command(command);
+    }
     let project = project(&cli)?;
     let user = UserConfig::load()?;
     // Init must be able to replace malformed rules explicitly; every other command fails closed.
@@ -2610,6 +2788,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Review { .. } => "review",
         Command::Agent { .. } => "agent",
         Command::Semantic { .. } => "semantic",
+        Command::SyncKey { .. } => "sync-key",
     }
 }
 fn main() {
