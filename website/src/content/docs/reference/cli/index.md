@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: "Every memctrl command and option, generated from memctrl 2.9.0."
+description: "Every memctrl command and option, generated from memctrl 2.10.0."
 sidebar:
   label: Overview
   order: 0
@@ -61,6 +61,7 @@ memctrl is one binary. Every command prints JSON on stdout, except the Markdown 
 | [`memctrl sync`](/memctrl/reference/cli/sync/) | After pulling: import memory.md (new entries as candidates, retractions applied), then export your store merged with it |
 | [`memctrl import`](/memctrl/reference/cli/import/) | Import a memctrl export; never overwrites local memories. New entries arrive as candidates unless you pass --accept after reading the file's changes |
 | [`memctrl check`](/memctrl/reference/cli/check/) | Validate memory.md without a database (for CI): format, ids, hashes, layout, and with --base that no retraction was dropped |
+| [`memctrl sync-key`](/memctrl/reference/cli/sync-key/) | Your sync key: what you export on one of your machines arrives active on the others |
 
 ## Search by meaning
 
@@ -113,4 +114,4 @@ Every command takes these two options. Without them, memctrl walks up from the c
 | `-h, --help` | Print help | |
 | `-V, --version` | Print version | |
 
-<sub>Generated from `memctrl 2.9.0` by `website/scripts/gen-cli.mjs`.</sub>
+<sub>Generated from `memctrl 2.10.0` by `website/scripts/gen-cli.mjs`.</sub>

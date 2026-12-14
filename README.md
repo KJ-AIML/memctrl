@@ -90,7 +90,7 @@ A worktree made with `git worktree add` uses the main worktree's store, so it st
 
 ```bash
 # Any platform with a Rust toolchain
-cargo install --git https://github.com/KJ-AIML/memctrl --tag v2.9.0 --locked
+cargo install --git https://github.com/KJ-AIML/memctrl --tag v2.10.0 --locked
 
 # From source
 git clone https://github.com/KJ-AIML/memctrl.git && cd memctrl
@@ -194,6 +194,15 @@ memctrl checkpoint show       # what the next session on this branch would get, 
 memctrl checkpoint note "Tried rotating the session id inside the transaction: deadlocks with the audit trigger"
 memctrl checkpoint clear      # delete this branch's checkpoint
 ```
+
+**Carry it to another branch or machine.** Checkpoints stay on the machine that saved them. To pick up on another one (or on a new branch made from the old one), print the checkpoint where it was saved and import it where you continue:
+
+```bash
+memctrl checkpoint show --format json --branch feat/auth > auth.json   # where it was saved
+memctrl checkpoint import auth.json --branch feat/auth-2               # where you continue (- reads stdin)
+```
+
+The import is redacted and clipped again, keeps your `prompts` setting, and the next session sees one line saying the checkpoint was carried over. A newer checkpoint already saved for that branch is kept unless you pass `--force`. `show`, `note` and `clear` also take `--branch`.
 
 ```toml
 # ~/.config/memctrl/config.toml, or a repository's .memoryrc
@@ -348,7 +357,9 @@ The export is plain Markdown: readable entries plus metadata comments (identity,
 - **Few merge conflicts.** Entries are ordered by id, so two pull requests that each add one rarely touch the same lines.
 - Verification arrives as `unverified` unless you pass `--trust-verification`.
 
-`.memctrl/.gitignore` keeps the database out of git.
+`.memctrl/.gitignore` keeps the database out of git. A fresh clone has `memory.md` but no store: run `memctrl init`, then `memctrl sync`. Until then the hooks print nothing.
+
+**Your own machines.** Reviewing your own entries again on your laptop is busywork. Give your machines one sync key: run `memctrl sync-key init` and `memctrl sync-key show` on one, and `memctrl sync-key set` on each of the others (both only at a terminal). From then on, `export` signs each entry with your key, and `sync` on your other machines accepts what your key signed without asking. Teammates' entries, edited entries and entries signed with another key still wait for review; the guard still holds what it flags; an agent's note stays a note. The key lives beside your user config, readable by you only, and a repository can't name it or bring one. Anyone with the key can write memories that arrive active on your machines, so keep it private.
 
 ### Measure it
 
@@ -416,6 +427,8 @@ With a few dozen notes, memctrl 2.6 and a CLAUDE.md get the same tasks right, an
 | Correct a memory | `memctrl refute <id> --reason "…"`, or add the right fact and `memctrl supersede <old> <new>` |
 | Remove a memory | `memctrl forget <id>` (teammates' stores forget it when they sync) |
 | Share with the team | `memctrl export`, commit `.memctrl/memory.md`; after pulling, `memctrl sync` |
+| Trust your own machines | `memctrl sync-key init` and `sync-key show` on one, `memctrl sync-key set` on the others (in a terminal) |
+| Continue on another machine | `memctrl checkpoint show --format json --branch B` there, `memctrl checkpoint import - --branch B2` here |
 | Check store health | `memctrl doctor` |
 
 Layers decide how long a memory lives: `project` (the default for `add`) has no default expiry, `user` lasts 90 days and `session` seven days. Ids can be shortened to the 8 characters the brief shows. `memctrl --help` lists every command, including the memory tree, decay and reinforcement, reflection, provenance and telemetry; `memctrl <command> --help` shows its options.

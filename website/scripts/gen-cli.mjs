@@ -96,7 +96,7 @@ const GROUPS = [
   ['Everyday use', ['add', 'query', 'context', 'recall', 'checkpoint', 'list', 'show']],
   ['Review and correct', ['candidates', 'accept', 'pin', 'unpin', 'reject', 'dispute', 'refute', 'supersede', 'forget', 'clear', 'history']],
   ['Code citations', ['cite', 'stale', 'refresh']],
-  ['Team sharing', ['export', 'sync', 'import', 'check']],
+  ['Team sharing', ['export', 'sync', 'import', 'check', 'sync-key']],
   ['Search by meaning', ['semantic']],
   ['Measure and maintain', ['eval', 'doctor', 'stats', 'maintenance', 'decay', 'reinforce']],
   ['Structure and automation', ['tree', 'trigger', 'audit', 'reflect', 'done', 'review', 'agent']],

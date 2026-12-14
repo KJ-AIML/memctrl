@@ -1,36 +1,36 @@
-# MemCtrl 2.9.0: where work left off
+# MemCtrl 2.10.0: work that follows you to your other machine
 
-memctrl kept what stays true about a project, and nothing about the work in hand. After `/clear`, a compaction or a new terminal, the agent got the project's memories and not what you had asked, where it had stopped or what had failed, so you avoided `/clear` and retyped the task after every compaction. A worktree without its own store had no store at all. This release keeps a small checkpoint per branch, saved by the hooks from what the host already hands them, and shows it to the next session on that branch. Nothing is typed.
+memctrl kept memory per machine. You could share `memory.md` through git, but on your second machine every entry waited for a review at a terminal, so the agent there knew nothing until you sat down and accepted them. And the checkpoint, where work on a branch left off, never left the machine it was saved on. This release lets both travel: your own exports arrive active on your other machines, and a checkpoint can be carried to another branch or machine.
+
+This release includes 2.9.0, which was never published.
 
 ## What's new
 
-- **A checkpoint per branch.** It holds the last three requests, the agent's last message, the last compaction summary (Claude Code only), the files with uncommitted changes, and notes. It's one JSON file per branch in `.memctrl/checkpoints/`, which git ignores. Every part is redacted before it's saved.
-- **Shown when you start over.** A session that starts fresh or after `/clear` gets "Where work on `<branch>` left off" next to the brief, framed as notes the current request outranks. Not on resume, compaction or a fork, which still hold the conversation. Only if the checkpoint is under 7 days old, and within 900 tokens. Each part is checked by the guard as the block is built; a part that reads like instructions is left out, and the block says so. Claude Code also shows you one line: ``memctrl: picked up where `feat/auth-sessions` left off (2 hours ago)``.
-- **Failed approaches have two ways in.** Before Claude Code compacts, a hook asks it to keep the request, the decisions, every approach that failed and why, and the next step in its summary. And anyone, the agent included, can leave a note: `memctrl checkpoint note "Tried X: deadlocks with the audit trigger"`. `memctrl checkpoint show` prints what the next session would get, and `memctrl checkpoint clear` deletes it.
-- **Session-layer notes reach the next session.** Up to 5 of them join the checkpoint's notes. Before, the brief and recall never read the `session` layer, so notes saved there never came back.
-- **Worktrees share the store.** A worktree made with `git worktree add` uses the main worktree's store, so it starts with the project's memories. Checkpoints are kept per branch, and git allows a branch in only one worktree, so worktrees don't overwrite each other's. `memctrl init --force` gives one its own store and keeps its `.memoryrc`.
-- **New hooks.** `memctrl install --tool <host> --hook` adds `Stop`, `PreCompact`, `PostCompact` and a second `SessionStart` handler for Claude Code; `Stop` and a second `SessionStart` for Codex; `AfterAgent` and a second `SessionStart` for Gemini CLI. Codex and Gemini CLI hand over no compaction summary, so they get the last exchange and the files.
-- **Your settings.** `[continuity] prompts = false` keeps your requests out of the checkpoint (requests kept earlier are dropped at the next save and never shown), and `enabled = false` turns checkpoints off, in your user config or a repository's `.memoryrc`, which can only turn them off. `MEMCTRL_CONTINUITY=off` does it for one command.
+- **Your sync key.** `memctrl sync-key init` makes a key on one machine. `memctrl sync-key show` prints it there, and `memctrl sync-key set` on each of your other machines takes it. From then on, export signs each entry (HMAC-SHA256 over its metadata), and import accepts the entries your key signed without `--accept` and without the terminal prompt: you reviewed them when you gave the machine the key. Teammates' entries, edited entries and entries signed with another key still arrive as candidates. The guard still holds what it flags, an entry's source travels with it (an agent's note stays a note), and verification is still capped at `unverified`. The key lives beside your user config, readable by you only; a repository can't name it, bring it or turn it off. `show` and `set` work only at a terminal.
+- **Carry a checkpoint.** `memctrl checkpoint show --format json --branch B` prints a branch's checkpoint, and `memctrl checkpoint import <file|-> [--branch B]` takes it over on another branch or machine. It is rebuilt as the hooks build one: redacted, clipped and counted again, and without your requests when `[continuity] prompts = false`. The next session there gets "Where work on `B` left off", with one line saying it was carried over. A newer checkpoint already saved for that branch is kept unless you pass `--force`.
+- **`--branch` on `checkpoint show`, `note` and `clear`**, for a branch that isn't checked out.
 
-On the machine this was built on, a `Stop` hook took about 0.2 s and a `SessionStart` checkpoint hook about 0.1 s, release build, Windows 11.
+## Included from 2.9.0
 
-## Fixes
+- **A checkpoint per branch**, saved by the hooks from what the host hands them: the last three requests, the agent's last message, the last compaction summary (Claude Code), the uncommitted files, and notes. A fresh session or `/clear` gets "Where work on `<branch>` left off" next to the brief, within 900 tokens, if it is under 7 days old.
+- **New hooks** for Claude Code, Codex and Gemini CLI (`Stop`, `PreCompact`, `PostCompact`, `AfterAgent` and a second `SessionStart`). Run `memctrl install --tool <host> --hook` again.
+- **Worktrees share the main worktree's store.**
+- **`memctrl add` without `--layer` saves to `project`**, not `session`.
+- **The hook brief stays under Claude Code's 10,000-character cap.**
 
-- **The brief stays under Claude Code's cap on hook output.** Claude Code replaces hook output over 10,000 characters with a file path and a 2,000-character preview, and the brief's 3,000-token budget can reach 12,000 characters. For Claude Code and Codex, the brief now shrinks its budget until it fits 9,500 characters, and a trimmed brief records one provenance row, not one per try. A large store shows fewer memories at session start; the header names what didn't fit.
-- **`memctrl add` without `--layer` saves to `project`.** It saved to `session`, which the brief and recall don't read and which expires in seven days, so the quickest way to save a note lost it. The skill no longer tells agents to save work in progress there.
+The full 2.9.0 notes are in [docs/history/RELEASE_NOTES-2.9.0.md](docs/history/RELEASE_NOTES-2.9.0.md).
 
 ## Not measured
 
-No agent benchmark was run for this release, so there's no number for how often a checkpoint helps an agent finish a task after `/clear` or a compaction. The 9,500-character cap follows Claude Code's documentation, not a recorded session: what the model receives from a brief just under or over the cap wasn't checked. The hooks were run by hand against the release binary with the JSON each host documents, not inside a live Claude Code, Codex or Gemini CLI session, so whether Claude Code shows the `systemMessage` line wasn't seen either.
+No agent benchmark was run. The two-machine flow (sign on one, import on the other, carry a checkpoint to a new branch) was run with the release binary in two clones with separate configs, not on two physical machines.
 
 ## Upgrading
 
-See the 2.8.0 → 2.9.0 section of [MIGRATION.md](MIGRATION.md). In short:
+See the 2.8.0 → 2.10.0 section of [MIGRATION.md](MIGRATION.md). In short:
 
-- **Run `memctrl install --tool <host> --hook` again** to get the new hooks. Codex asks you to trust them with `/hooks`.
-- **`memctrl add` defaults to `project`.** Scripts that want a seven-day note pass `--layer session`.
-- **Your last three requests are kept on disk**, redacted, in `.memctrl/checkpoints/`, where 2.8 stored no prompt. Set `[continuity] prompts = false` to stop it; that also drops requests already kept, at the next save, and they are never shown.
-- **No schema change.** 2.8.0 and 2.9.0 work on one store.
+- **Upgrade your machines together.** A signed export is still readable by 2.9 and 2.8, which ignore the signature; but they re-export your entries without it.
+- **Run `memctrl install --tool <host> --hook` again** if you come from 2.8, for the checkpoint hooks.
+- **No schema change.**
 
 ## Install
 
