@@ -50,6 +50,125 @@ pub struct Checkpoint {
     pub files: Vec<String>,
     pub files_at: Option<String>,
     pub notes: Vec<Part>,
+    /// Set when this checkpoint was carried over (`memctrl checkpoint import`) from another
+    /// branch, usually on another machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<Carried>,
+}
+
+/// Where a carried checkpoint came from.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Carried {
+    pub branch: Option<String>,
+    /// When it was carried over.
+    pub at: String,
+}
+
+/// Largest checkpoint file `import` reads.
+pub const IMPORT_BYTES: usize = 64 * 1024;
+/// Longest branch name accepted from the command line.
+const BRANCH_CHARS: usize = 200;
+
+/// Whether `name` can be a branch name given on the command line: git's own rules for the
+/// characters that matter here (no control characters, spaces, `..`, `~^:?*[\`, no leading `-`
+/// or `/`, no trailing `/`, `.` or `.lock`).
+pub fn valid_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= BRANCH_CHARS
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains("//")
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !name.split('/').any(|part| part.starts_with('.'))
+}
+
+/// The checkpoint file for `branch` in the repository that holds `worktree`, whether or not
+/// that branch is checked out.
+pub fn file_for_branch(store_dir: &Path, worktree: &Path, branch: &str) -> PathBuf {
+    let root = gitmeta::repo_root(worktree).unwrap_or_else(|| worktree.to_path_buf());
+    let head = Head::Branch(branch.to_string());
+    let name = format!("{}.json", key(Some(&head), &identity(&root), &root));
+    store_dir.join("checkpoints").join(name)
+}
+
+fn parse_time(at: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(at)
+        .map(|t| t.with_timezone(&Utc))
+        .ok()
+        .filter(|t| *t <= now)
+        .unwrap_or(now)
+}
+
+/// A checkpoint someone carried from another branch or machine, rebuilt part by part as the
+/// hooks build one: sanitized, clipped and counted the same way. Times are kept when they
+/// parse and aren't in the future. `keep_prompts` false drops the requests.
+pub fn carried(text: &str, keep_prompts: bool, now: DateTime<Utc>) -> Result<Checkpoint> {
+    anyhow::ensure!(
+        text.len() <= IMPORT_BYTES,
+        "a checkpoint is at most {} KiB",
+        IMPORT_BYTES / 1024
+    );
+    let raw: Checkpoint = serde_json::from_str(text)
+        .context("not a memctrl checkpoint (JSON from `memctrl checkpoint show --format json`)")?;
+    anyhow::ensure!(
+        raw.version <= VERSION,
+        "written by a newer memctrl (checkpoint v{}); upgrade memctrl to read it",
+        raw.version
+    );
+    let mut out = Checkpoint::default();
+    if keep_prompts {
+        for prompt in raw.prompts.iter().rev().take(MAX_PROMPTS).rev() {
+            out.record_prompt(&prompt.text, parse_time(&prompt.at, now));
+        }
+    }
+    if let Some(message) = &raw.last_message {
+        out.record_message(&message.text, parse_time(&message.at, now));
+    }
+    if let Some(summary) = &raw.compaction {
+        out.record_compaction(&summary.text, parse_time(&summary.at, now));
+    }
+    for note in raw.notes.iter().rev().take(MAX_NOTES).rev() {
+        out.add_note(&note.text, parse_time(&note.at, now));
+    }
+    if !raw.files.is_empty() {
+        let at = raw
+            .files_at
+            .as_deref()
+            .map_or(now, |at| parse_time(at, now));
+        out.record_files(raw.files.clone(), at);
+    }
+    let source = raw
+        .branch
+        .as_deref()
+        .map(|b| sanitize_text(b.trim()))
+        .filter(|b| valid_branch(b));
+    out.version = VERSION;
+    out.branch = source.clone();
+    out.updated_at = Some(timestamp(
+        raw.updated_at
+            .as_deref()
+            .map_or(now, |at| parse_time(at, now)),
+    ));
+    out.carried_from = Some(Carried {
+        branch: source,
+        at: timestamp(now),
+    });
+    Ok(out)
+}
+
+/// When `checkpoint` was last saved, if it says.
+pub fn saved_at(checkpoint: &Checkpoint) -> Option<DateTime<Utc>> {
+    checkpoint
+        .updated_at
+        .as_deref()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc))
 }
 
 /// `text` cut to `max` characters: its first third and its end, with " … " between.
@@ -456,8 +575,25 @@ pub fn render(
         None => "# Where work here left off (memctrl)".into(),
     };
     let ago = saved.map(|at| age(at, now));
+    let carried = checkpoint
+        .carried_from
+        .as_ref()
+        .map(|from| match &from.branch {
+            Some(name) => format!(
+                " Carried over from `{}`, on another branch or machine.",
+                sanitize_text(name)
+            ),
+            None => " Carried over from another branch or machine.".to_string(),
+        });
+    let carried = carried.unwrap_or_default();
     let intro = match &ago {
+        Some(ago) if checkpoint.carried_from.is_some() => {
+            format!("Saved {ago}.{carried} {PREAMBLE}")
+        }
         Some(ago) => format!("Saved {ago} by the last session on this branch. {PREAMBLE}"),
+        None if checkpoint.carried_from.is_some() => {
+            format!("{}. {PREAMBLE}", carried.trim().trim_end_matches('.'))
+        }
         None => PREAMBLE.into(),
     };
     let mut shown = Shown {

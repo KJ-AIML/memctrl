@@ -28,5 +28,6 @@ pub mod search;
 pub mod semantic;
 pub mod span;
 pub mod store;
+pub mod synckey;
 pub mod telemetry;
 pub mod tree;

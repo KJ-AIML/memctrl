@@ -13,6 +13,7 @@ use crate::guard::{self, Policy};
 use crate::model::{ClaimType, LifecycleState, Memory, NewMemory, VerificationState};
 use crate::sanitize::{sanitize_text, validate_identifier};
 use crate::store::{AtomicWrite, MemoryStore};
+use crate::synckey::SyncKey;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -76,6 +77,44 @@ struct Meta {
     cite: Vec<CiteMeta>,
     /// Digest of the entry text as exported.
     sha: String,
+    /// The exporter's sync key id and HMAC over this metadata (without these two fields), so the
+    /// same person's other machines can import the entry without a review. See `synckey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sig: Option<String>,
+}
+
+impl Meta {
+    /// What a signature covers: this metadata as JSON, without `kid` and `sig`.
+    fn signed_text(&self) -> Result<String> {
+        let mut unsigned = self.clone();
+        unsigned.kid = None;
+        unsigned.sig = None;
+        Ok(serde_json::to_string(&unsigned)?)
+    }
+
+    fn sign(&mut self, key: &SyncKey) -> Result<()> {
+        let text = self.signed_text()?;
+        self.kid = Some(key.id());
+        self.sig = Some(key.sign(&text));
+        Ok(())
+    }
+
+    /// `Some(true)` when the entry carries a signature that `key` made over exactly this
+    /// metadata, `Some(false)` for a signature that doesn't check out (another key, or edited
+    /// metadata), `None` when it carries none.
+    fn signed_by(&self, key: &SyncKey) -> Option<bool> {
+        let sig = self.sig.as_deref()?;
+        if self.kid.as_deref() != Some(key.id().as_str()) {
+            return Some(false);
+        }
+        Some(
+            self.signed_text()
+                .map(|text| key.verify(&text, sig))
+                .unwrap_or(false),
+        )
+    }
 }
 
 /// How a memory was retracted. Merging only ever moves a memory to a stronger state:
@@ -239,7 +278,7 @@ fn assemble(mut items: Vec<Item>, mut retracted: Vec<(String, String)>) -> Strin
     out
 }
 
-fn store_meta(store: &MemoryStore, memory: &Memory) -> Result<Meta> {
+fn store_meta(store: &MemoryStore, memory: &Memory, key: Option<&SyncKey>) -> Result<Meta> {
     let content = memory.content.trim_end();
     let cite = store
         .citations(&memory.id)?
@@ -256,7 +295,7 @@ fn store_meta(store: &MemoryStore, memory: &Memory) -> Result<Meta> {
             head_offset: c.head_offset,
         })
         .collect();
-    Ok(Meta {
+    let mut meta = Meta {
         id: memory.id.clone(),
         layer: memory.layer.clone(),
         claim_type: memory.claim_type,
@@ -271,7 +310,13 @@ fn store_meta(store: &MemoryStore, memory: &Memory) -> Result<Meta> {
         valid_until: memory.valid_until.clone(),
         cite,
         sha: text_digest(content),
-    })
+        kid: None,
+        sig: None,
+    };
+    if let Some(key) = key {
+        meta.sign(key)?;
+    }
+    Ok(meta)
 }
 
 fn retraction_block(record: &Retraction, text: Option<&str>) -> Result<(String, String)> {
@@ -399,6 +444,17 @@ pub fn render_merged(
     layers: &[String],
     existing: Option<&str>,
 ) -> Result<(String, usize)> {
+    render_signed(store, layers, existing, None)
+}
+
+/// `render_merged`, signing the entries this store renders with `key` (your sync key). Carried
+/// entries keep the signature they arrived with: only your own store's entries get yours.
+pub fn render_signed(
+    store: &MemoryStore,
+    layers: &[String],
+    existing: Option<&str>,
+    key: Option<&SyncKey>,
+) -> Result<(String, usize)> {
     for layer in layers {
         validate_identifier(layer, "layer")?;
     }
@@ -443,7 +499,7 @@ pub fn render_merged(
             if retracted.contains_key(&memory.id) {
                 continue;
             }
-            let meta = store_meta(store, &memory)?;
+            let meta = store_meta(store, &memory, key)?;
             from_store.insert(memory.id.clone());
             items.push(Item {
                 section: section(&memory),
@@ -693,6 +749,9 @@ pub struct ImportOptions {
     /// candidates an earlier import created from them. Without it, everything new arrives as a
     /// candidate. Edited and guard-flagged entries stay candidates either way.
     pub accept: bool,
+    /// Your sync key. An entry signed with it, unedited, arrives accepted without `accept`: you
+    /// exported it on another of your machines. The guard still holds what it flags.
+    pub key: Option<SyncKey>,
 }
 impl Default for ImportOptions {
     fn default() -> Self {
@@ -701,6 +760,7 @@ impl Default for ImportOptions {
             dry_run: false,
             trust_verification: false,
             accept: false,
+            key: None,
         }
     }
 }
@@ -721,6 +781,8 @@ enum Action {
         created_at: String,
         memory: NewMemory,
         anchors: Vec<Anchor>,
+        /// Accepted because your sync key signed it, not because of `accept`.
+        signed: bool,
     },
     Candidate {
         memory: NewMemory,
@@ -730,6 +792,7 @@ enum Action {
     Promote {
         id: String,
         content: String,
+        signed: bool,
     },
     Unchanged,
     KeptLocal,
@@ -899,6 +962,7 @@ pub fn import_with(
     let mut capped = 0;
     let mut redacted = std::collections::BTreeSet::new();
     let mut oversized = Vec::new();
+    let mut bad_signature = Vec::new();
     let mut plan = Vec::new();
     // Ids the file itself retracts: their live copies (from an older export, say) are skipped.
     let retracted_here: HashSet<String> = entries
@@ -950,6 +1014,12 @@ pub fn import_with(
                     .collect::<Result<Vec<_>>>()
                     .map_err(context)?;
                 let edited = text_digest(&entry.content) != meta.sha;
+                let signature = options.key.as_ref().and_then(|key| meta.signed_by(key));
+                if signature == Some(false) {
+                    bad_signature.push(entry.line);
+                }
+                let signed = signature == Some(true) && !edited;
+                let accept = options.accept || signed;
                 let mut verification = meta.verification_state;
                 let base = |verification| NewMemory {
                     layer: meta.layer.clone(),
@@ -997,11 +1067,12 @@ pub fn import_with(
                 } else if let Some(local) = store.get_memory(&id, true)? {
                     if local.content != content {
                         Action::KeptLocal
-                    } else if options.accept && promotable(&local) {
+                    } else if accept && promotable(&local) {
                         pending.remove(&content);
                         Action::Promote {
                             id,
                             content: content.clone(),
+                            signed: !options.accept,
                         }
                     } else if meta.verification_state == VerificationState::Disputed
                         && local.lifecycle_state == LifecycleState::Accepted
@@ -1024,8 +1095,12 @@ pub fn import_with(
                         capped += 1;
                     }
                     let mut memory = base(verification);
-                    memory.lifecycle_state = new_state;
-                    if !options.accept {
+                    memory.lifecycle_state = if accept {
+                        LifecycleState::Accepted
+                    } else {
+                        new_state
+                    };
+                    if !accept {
                         memory.tags.push(NEW_TAG.into());
                     }
                     Action::Keep {
@@ -1033,6 +1108,7 @@ pub fn import_with(
                         created_at,
                         memory,
                         anchors,
+                        signed: !options.accept && signed,
                     }
                 }
             }
@@ -1040,6 +1116,7 @@ pub fn import_with(
                 Some(Some(id)) => Action::Promote {
                     id,
                     content: content.clone(),
+                    signed: false,
                 },
                 _ => Action::Unchanged,
             },
@@ -1067,15 +1144,25 @@ pub fn import_with(
         plan.push((entry.line, action));
     }
     if options.accept {
+        // What your key signed was reviewed when you gave this machine the key.
         let accepting: Vec<String> = plan
             .iter()
             .filter_map(|(_, action)| match action {
-                Action::Keep { memory, .. } | Action::Candidate { memory, .. }
+                Action::Keep {
+                    memory,
+                    signed: false,
+                    ..
+                }
+                | Action::Candidate { memory, .. }
                     if memory.lifecycle_state == LifecycleState::Accepted =>
                 {
                     Some(memory.content.clone())
                 }
-                Action::Promote { content, .. } => Some(content.clone()),
+                Action::Promote {
+                    content,
+                    signed: false,
+                    ..
+                } => Some(content.clone()),
                 _ => None,
             })
             .collect();
@@ -1084,6 +1171,7 @@ pub fn import_with(
         }
     }
     let (mut imported, mut candidates, mut quarantined) = (Vec::new(), Vec::new(), 0);
+    let mut signed_accepted = 0;
     let (mut unchanged, mut kept_local) = (0, 0);
     let (mut forgotten, mut duplicate_ids, mut duplicate_content, mut other_layers) = (0, 0, 0, 0);
     let mut retractions: std::collections::BTreeMap<&'static str, usize> = Default::default();
@@ -1108,8 +1196,11 @@ pub fn import_with(
             Action::Skipped(Skip::DuplicateId) => duplicate_ids += 1,
             Action::Skipped(Skip::DuplicateContent) => duplicate_content += 1,
             Action::Skipped(Skip::Layer) => other_layers += 1,
-            Action::Promote { id, .. } => {
+            Action::Promote { id, signed, .. } => {
                 store.accept_imported(&id).map_err(context)?;
+                if signed {
+                    signed_accepted += 1;
+                }
                 imported.push(id);
             }
             Action::Keep {
@@ -1117,6 +1208,7 @@ pub fn import_with(
                 created_at,
                 mut memory,
                 anchors,
+                signed,
             } => {
                 let verdict = guard::inspect(&memory.content, "import", policy);
                 if verdict.quarantined() {
@@ -1133,6 +1225,9 @@ pub fn import_with(
                 if state == LifecycleState::Candidate {
                     candidates.push(id);
                 } else {
+                    if signed {
+                        signed_accepted += 1;
+                    }
                     imported.push(id);
                 }
             }
@@ -1178,6 +1273,13 @@ pub fn import_with(
     });
     if !retractions.is_empty() {
         report["retracted"] = json!(retractions);
+    }
+    if signed_accepted > 0 {
+        report["signed_accepted"] = json!(signed_accepted);
+    }
+    if !bad_signature.is_empty() {
+        report["bad_signature"] = json!(bad_signature);
+        report["bad_signature_note"] = json!("signed with another key, or the metadata changed after signing: these entries were treated as unsigned");
     }
     if !redacted.is_empty() {
         report["redacted"] = json!(redacted);
